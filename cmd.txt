@@ -1,0 +1,6 @@
+mkdir username
+cd username
+python3 -m venv .venv
+source .venv/bin/activate
+pip install -r requirements.txt
+vim main.py

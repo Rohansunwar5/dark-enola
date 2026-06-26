@@ -21,7 +21,7 @@ class WebsiteChecker:
         if not sites_to_check:
             raise ValueError("The requested site is not supported")
 
-        with ThreadPoolExecutor(max_workers=20) as executor:
+        with ThreadPoolExecutor(max_workers=30) as executor:
             futures = [executor.submit(self._check_site, site_name, site_info, username) for site_name, site_info in sites_to_check.items()]
             for future in futures:
                 result = future.result()
