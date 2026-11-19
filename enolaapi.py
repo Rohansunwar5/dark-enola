@@ -1,31 +1,23 @@
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi import FastAPI, HTTPException
-from fastapi.responses import StreamingResponse
-from pydantic import BaseModel
-from typing import Optional, Tuple, Iterator, List, Dict
-import requests
-import json
+from pydantic import BaseModel, Field
 import logging
-from concurrent.futures import ThreadPoolExecutor, as_completed
+import threading
+import enola_core as core
 
 # Logging setup
 logging.basicConfig(level=logging.INFO)
 
-# Global cache for site data
-SITE_DATA = None
-
-def load_site_data():
-    """Fetch and cache site data at startup."""
-    global SITE_DATA
-    url = "https://raw.githubusercontent.com/WebBreacher/WhatsMyName/main/wmn-data.json"
-    try:
-        response = requests.get(url)
-        response.raise_for_status()
-        SITE_DATA = response.json()["sites"]
-        logging.info("Successfully loaded site data.")
-    except requests.RequestException as e:
-        logging.error(f"Failed to fetch site data: {e}")
-        SITE_DATA = None  # Ensure it's not used in a broken state
+# Measured: 2 lookups at once in one process cost ~1s extra; 3 starved the GIL and dropped hits.
+# Host-wide lookups at once = uvicorn --workers x this; each opens ~670 connections and burns
+# ~8 CPU-seconds. Past what the host's network/CPU sustain, sites time out and hits drop silently:
+# watch the "N slow sites skipped" log line (healthy: < ~10) when tuning --workers.
+# core.POOL is sized for 2 (800 threads per lookup); raise both together.
+LOOKUPS_PER_WORKER = 2
+LOOKUP_SLOTS = threading.Semaphore(LOOKUPS_PER_WORKER)
+# Give up queueing before nginx (60s default) or the client (90s) does, so a slot is never spent on
+# a request nobody is waiting for anymore -- that pile-up is what made requests go missing.
+QUEUE_WAIT = 40
 
 app = FastAPI()
 
@@ -40,69 +32,20 @@ app.add_middleware(
 @app.on_event("startup")
 def startup_event():
     """Runs once when the app starts."""
-    load_site_data()
-
-def check_site(site, username, headers) -> Optional[Tuple[str, str]]:
-    """Checks if the username exists on a given site."""
-    site_name = site.get("name", "Unknown")
-
-    uri_template = site.get("uri_check")
-    if not uri_template or "{account}" not in uri_template:
-        logging.warning(f"Skipping site '{site_name}' due to invalid or unsupported uri_check format: {uri_template}")
-        return None
-
-    try:
-        uri_check = uri_template.format(account=username)
-        res = requests.get(uri_check, headers=headers, timeout=10)
-
-        estring_pos = site.get("e_string", "") in res.text
-        estring_neg = site.get("m_string", "") in res.text
-        expected_code = site.get("e_code", 200)
-
-        if res.status_code == expected_code and estring_pos and not estring_neg:
-            return site_name, uri_check
-    except (requests.RequestException, KeyError, ValueError) as e:
-        logging.warning(f"Error checking site '{site_name}': {e}")
-
-    return None
-
-
-def search_user_stream(username: str) -> Iterator[str]:
-    """Performs username lookup and streams results as a JSON array."""
-    if SITE_DATA is None:
-        yield json.dumps([])  # Return an empty array if site data isn't loaded
-        return
-
-    headers = {
-        "Accept": "text/html, application/xhtml+xml, application/xml;q=0.9,*/*;q=0.8",
-        "Accept-Language": "en-US,en;q=0.8",
-        "Accept-Encoding": "gzip, deflate",
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0;Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/104.0.0.0 Safari/537.36",
-    }
-
-    results: List[Dict[str, str]] = []
-    yield "["  # Start JSON array
-
-    first = True
-    with ThreadPoolExecutor(max_workers=679) as executor:
-        futures = {executor.submit(check_site, site, username, headers): site for site in SITE_DATA}
-
-        for future in as_completed(futures):
-            result = future.result()
-            if result:
-                site_name, uri_check = result
-                new_entry = {"site": site_name, "url": uri_check}
-
-                if not first:
-                    yield ","
-                yield json.dumps(new_entry)
-                first = False  # Ensure commas separate objects properly
-
-    yield "]"  # End JSON array
+    core.load_site_data()
 
 class UsernameRequest(BaseModel):
-    username: str
+    username: str = Field(pattern=core.USERNAME_PATTERN)
 
 @app.post("/search_username/")
 def search_username(data: UsernameRequest):
-    return StreamingResponse(search_user_stream(data.username), media_type="application/json")
+    if core.SITE_DATA is None:
+        core.load_site_data()  # boot-time fetch failed; retry instead of serving empty results until restart
+    if core.SITE_DATA is None:
+        raise HTTPException(status_code=503, detail="Site list not loaded")
+    if not LOOKUP_SLOTS.acquire(timeout=QUEUE_WAIT):
+        raise HTTPException(status_code=503, detail="Enola busy, retry shortly")
+    try:
+        return core.lookup(data.username)
+    finally:
+        LOOKUP_SLOTS.release()
